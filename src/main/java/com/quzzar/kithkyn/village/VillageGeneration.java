@@ -6,10 +6,12 @@ import com.quzzar.kithkyn.village.buildings.VillageStyle;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
-import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
@@ -31,8 +33,9 @@ public final class VillageGeneration {
     private static final int FOOTPRINT_CHUNK_RADIUS = 3;
     private static final int MAX_PROBES = 2;
     private static final int MAX_CANDIDATE_CHECKS = 32;
+    static final int MAX_CACHED_SEARCHES = 256;
 
-    private final Map<Long, Search> searches = new HashMap<>();
+    private final Map<Long, Search> searches = new LinkedHashMap<>(16, 0.75f, true);
     private int regionCursor;
 
     /** At most two exact terrain plans per second across all players, with no chunk generation. */
@@ -60,8 +63,7 @@ public final class VillageGeneration {
         int start = Math.floorMod(regionCursor++, ordered.size());
         for (int checked = 0; checked < Math.min(MAX_CANDIDATE_CHECKS, ordered.size()); checked++) {
             long key = ordered.get((start + checked) % ordered.size());
-            Search search = searches.computeIfAbsent(key, ignored ->
-                new Search(candidateSites(level.getSeed(), ChunkPos.getX(key), ChunkPos.getZ(key))));
+            Search search = searchFor(level.getSeed(), key);
             BlockPos column = search.next();
             if (column == null || !footprintLoaded(level, column)) continue;
             // Unavailable land may become free after an in-flight founding fails, so defer it.
@@ -90,8 +92,34 @@ public final class VillageGeneration {
                 });
                 if (!reserved) search.complete(false);
             }
-            if (probes >= MAX_PROBES) return;
+            if (probes >= MAX_PROBES) break;
         }
+        pruneSearches(regions);
+    }
+
+    Search searchFor(long seed, long key) {
+        return searches.computeIfAbsent(key, ignored ->
+            new Search(candidateSites(seed, ChunkPos.getX(key), ChunkPos.getZ(key))));
+    }
+
+    /** Evict least-recently visited inactive, non-pending regions once exploration exceeds the cache bound. */
+    void pruneSearches(Set<Long> activeRegions) {
+        if (searches.size() <= MAX_CACHED_SEARCHES) return;
+        Iterator<Map.Entry<Long, Search>> iterator = searches.entrySet().iterator();
+        while (searches.size() > MAX_CACHED_SEARCHES && iterator.hasNext()) {
+            Map.Entry<Long, Search> entry = iterator.next();
+            if (!entry.getValue().isPending() && !activeRegions.contains(entry.getKey())) {
+                iterator.remove();
+            }
+        }
+    }
+
+    int cachedSearchCount() {
+        return searches.size();
+    }
+
+    boolean hasCachedSearch(long key) {
+        return searches.containsKey(key);
     }
 
     /** Stable region anchor; retaining the old seed and grid keeps exploration density familiar. */
@@ -164,6 +192,8 @@ public final class VillageGeneration {
         }
 
         void reserve() { pending = true; }
+
+        boolean isPending() { return pending; }
 
         void complete(boolean success) {
             pending = false;
